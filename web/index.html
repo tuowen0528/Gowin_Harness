@@ -130,8 +130,9 @@
           <textarea id="cfgSystem" rows="3"></textarea>
         </label>
         <label><span data-i18n="maxTokens">Max tokens</span>
-          <input id="cfgMaxTokens" type="number" min="1" step="1" />
+          <input id="cfgMaxTokens" type="text" inputmode="numeric" placeholder="8192 or 8k" />
         </label>
+        <p class="hint" data-i18n="maxTokensHint">Output cap per reply. Part of the context window, not the window itself.</p>
         <label><span data-i18n="maxIterations">Max tool-calling rounds</span>
           <input id="cfgMaxIterations" type="number" min="1" step="1" />
         </label>
@@ -171,8 +172,9 @@
           <button type="button" id="cfgSearch" class="switch" role="switch" aria-checked="true"><span class="knob"></span></button>
         </label>
         <label><span data-i18n="contextWindow">Context window (tokens)</span>
-          <input id="cfgContextWindow" type="number" min="1024" step="1024" />
+          <input id="cfgContextWindow" type="text" inputmode="numeric" placeholder="1000000 or 1M" />
         </label>
+        <p class="hint" data-i18n="contextWindowHint">The model's total context window, e.g. 1000000 or 1M. History budget = window × threshold − output reserve (max_tokens, capped at ¼ of the window).</p>
         <label><span data-i18n="contextMode">Context management</span>
           <select id="cfgContextMode">
             <option value="trim" data-i18n="ctxTrim">Trim oldest</option>

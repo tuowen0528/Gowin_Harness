@@ -119,6 +119,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("PATCH /api/conversations/{id}", s.handleConversation)
 	mux.HandleFunc("DELETE /api/conversations/{id}", s.handleConversation)
 	mux.HandleFunc("POST /api/conversations/{id}/messages", s.handleMessage)
+	mux.HandleFunc("GET /api/conversations/{id}/context", s.handleConversationContext)
 	mux.HandleFunc("DELETE /api/conversations/{id}/nodes/{node}", s.handleNode)
 
 	return withLogging(mux)
@@ -517,6 +518,14 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if cfg.MaxIterations < 0 {
 			cfg.MaxIterations = 0 // 0 = use DefaultMaxIterations
 		}
+		// Context window: 0 means "use the 32k default"; anything tiny is
+		// almost certainly a typo, so keep it at a usable floor.
+		if cfg.ContextWindow < 0 {
+			cfg.ContextWindow = 0
+		}
+		if cfg.ContextWindow > 0 && cfg.ContextWindow < 1024 {
+			cfg.ContextWindow = 1024
+		}
 		if cfg.Protocol != "anthropic" {
 			cfg.Protocol = "openai"
 		}
@@ -544,7 +553,8 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		logf("CONFIG", "saved provider=%s model=%s lang=%s", cfg.Provider, cfg.Model, cfg.Language)
+		logf("CONFIG", "saved provider=%s model=%s lang=%s ctx_window=%d budget=%d max_tokens=%d",
+			cfg.Provider, cfg.Model, cfg.Language, contextWindow(cfg), contextBudget(cfg, contextWindow(cfg)), cfg.MaxTokens)
 		writeJSON(w, http.StatusOK, map[string]string{"ok": "saved"})
 
 	default:
@@ -593,6 +603,32 @@ func (s *server) handleConversations(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// handleConversationContext reports the estimated context usage of one
+// conversation branch (?node=<leaf id>), so the header shows that
+// conversation's numbers as soon as it is opened — not the numbers of whatever
+// ran last. The estimate uses the same helpers as the per-run "context" event.
+func (s *server) handleConversationContext(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := s.store.Get(id); !ok {
+		http.Error(w, "conversation not found", http.StatusNotFound)
+		return
+	}
+	s.mu.Lock()
+	cfg := s.cfg
+	s.mu.Unlock()
+	msgs := make([]Message, 0, 8)
+	msgs = append(msgs, Message{Role: "system", Content: cfg.SystemPrompt})
+	for _, n := range s.store.Path(id, r.URL.Query().Get("node")) {
+		msgs = append(msgs, Message{Role: n.Role, Content: n.Content})
+	}
+	window := contextWindow(cfg)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tokens": messagesTokens(msgs),
+		"window": window,
+		"budget": contextBudget(cfg, window),
+	})
 }
 
 func (s *server) handleConversation(w http.ResponseWriter, r *http.Request) {
@@ -952,22 +988,8 @@ func findSkill(skills []Skill, name string) string {
 // within the configured context window. Emits a "context" event describing
 // what happened so the UI can show usage. Returns the (possibly trimmed) list.
 func applyContextManagement(ctx context.Context, cfg Config, messages []Message, emit func(event)) []Message {
-	window := cfg.ContextWindow
-	if window <= 0 {
-		window = 32768
-	}
-	threshold := cfg.ContextThreshold
-	if threshold <= 0 || threshold > 100 {
-		threshold = 80
-	}
-	// Reserve room for the model's output (max_tokens) plus tool schemas.
-	budget := window * threshold / 100
-	if cfg.MaxTokens > 0 {
-		budget -= cfg.MaxTokens
-	}
-	if budget < 1024 {
-		budget = window / 2
-	}
+	window := contextWindow(cfg)
+	budget := contextBudget(cfg, window)
 
 	res := fitContext(messages, budget, nil)
 	if res.TrimmedMsgs == 0 {

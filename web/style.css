@@ -717,6 +717,10 @@ footer textarea { flex: 1; resize: none; }
   box-shadow: var(--shadow);
   min-width: 240px;
   max-width: 340px;
+  /* Never grow past the viewport: a long list scrolls instead of covering the
+     conversation and running off the top of the window. */
+  max-height: 46vh;
+  overflow-y: auto;
   padding: 4px;
 }
 #mentionMenu.hidden { display: none; }
@@ -730,7 +734,8 @@ footer textarea { flex: 1; resize: none; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.mention-item:hover { background: var(--bg3); color: var(--label); }
+.mention-item:hover,
+.mention-item.active { background: var(--bg3); color: var(--label); }
 
 /* ---------- Context menu ---------------------------------------------------- */
 .ctx-menu {

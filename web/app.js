@@ -82,7 +82,11 @@ const I18N = {
     memoryEnabled: "Memory injection", memoryMax: "Memories injected per turn",
     kbAsk: "Ask before using a knowledge base", memoryEditor: "Memory file (memory.md)",
     searchEnabled: "Web search tool",
-    contextWindow: "Context window (tokens)", contextMode: "Context management",
+    contextWindow: "Context window (tokens)",
+    contextWindowHint: "The model's total context window, e.g. 1000000 or 1M. History budget = window × threshold − output reserve (max_tokens, capped at ¼ of the window).",
+    maxTokensHint: "Output cap per reply. Part of the context window, not the window itself.",
+    invalidNumber: "Enter a number (k/M suffixes allowed):",
+    contextMode: "Context management",
     ctxTrim: "Trim oldest", ctxSummarize: "Summarize (LLM)",
     contextThreshold: "Trim threshold (% of window)",
     ctxUsage: "ctx", ctxCache: "cache",
@@ -124,7 +128,11 @@ const I18N = {
     memoryEnabled: "记忆注入", memoryMax: "每轮注入记忆条数",
     kbAsk: "使用知识库前先询问", memoryEditor: "记忆文件（memory.md）",
     searchEnabled: "网络搜索工具",
-    contextWindow: "上下文窗口（token）", contextMode: "上下文管理",
+    contextWindow: "上下文窗口（token）",
+    contextWindowHint: "模型的总上下文窗口，例如 1000000 或 1M。历史预算 = 窗口 × 阈值 − 输出预留（max_tokens，最多按窗口的 1/4 预留）。",
+    maxTokensHint: "单次回复的输出上限，属于上下文窗口的一部分，不是窗口本身。",
+    invalidNumber: "请填写有效数字（可带 k/M 后缀）：",
+    contextMode: "上下文管理",
     ctxTrim: "裁剪最旧", ctxSummarize: "LLM 摘要",
     contextThreshold: "裁剪阈值（窗口百分比）",
     ctxUsage: "上下文", ctxCache: "缓存",
@@ -166,7 +174,11 @@ const I18N = {
     memoryEnabled: "記憶注入", memoryMax: "每輪注入記憶條數",
     kbAsk: "使用知識庫前先詢問", memoryEditor: "記憶檔案（memory.md）",
     searchEnabled: "網路搜尋工具",
-    contextWindow: "上下文視窗（token）", contextMode: "上下文管理",
+    contextWindow: "上下文視窗（token）",
+    contextWindowHint: "模型的總上下文視窗，例如 1000000 或 1M。歷史預算 = 視窗 × 閾值 − 輸出預留（max_tokens，最多按視窗的 1/4 預留）。",
+    maxTokensHint: "單次回覆的輸出上限，屬於上下文視窗的一部分，不是視窗本身。",
+    invalidNumber: "請填寫有效數字（可帶 k/M 後綴）：",
+    contextMode: "上下文管理",
     ctxTrim: "裁減最舊", ctxSummarize: "LLM 摘要",
     contextThreshold: "裁減閾值（視窗百分比）",
     ctxUsage: "上下文", ctxCache: "快取",
@@ -208,7 +220,11 @@ const I18N = {
     memoryEnabled: "メモリ注入", memoryMax: "ターンごとのメモリ注入数",
     kbAsk: "ナレッジベース使用前に確認", memoryEditor: "メモリファイル（memory.md）",
     searchEnabled: "Web検索ツール",
-    contextWindow: "コンテキストウィンドウ（トークン）", contextMode: "コンテキスト管理",
+    contextWindow: "コンテキストウィンドウ（トークン）",
+    contextWindowHint: "モデルの総コンテキストウィンドウ（例: 1000000 または 1M）。履歴予算 = ウィンドウ × 閾値 − 出力予約（max_tokens、ウィンドウの 1/4 まで）。",
+    maxTokensHint: "1回の応答の出力上限。コンテキストウィンドウ自体ではありません。",
+    invalidNumber: "有効な数値を入力してください（k/M 接尾辞可）：",
+    contextMode: "コンテキスト管理",
     ctxTrim: "最古をCut", ctxSummarize: "LLM要約",
     contextThreshold: "Cut閾値（ウィンドウ％）",
     ctxUsage: "コンテキスト", ctxCache: "キャッシュ",
@@ -576,32 +592,47 @@ function renderModelTag() {
   modelTag.textContent = (p ? p.name : config.provider || "custom") + " · " + (config.model || "?");
 }
 
-// renderUsage / renderContext feed a single combined stats line in the header:
-// context usage %, cache hit rate, and generation speed. Both events update
-// shared state so neither overwrites the other.
-let usageState = { prompt: 0, cached: 0, completion: 0, ctxTokens: 0, ctxWindow: 0, ctxPct: 0, trimmed: 0, mode: "trim", speed: 0 };
+// The header stats line (context usage %, cache hit rate, generation speed)
+// belongs to ONE conversation: every conversation keeps its own numbers, so
+// switching conversations shows that conversation's stats instead of whatever
+// ran last — and switching back restores them.
+function emptyStats() {
+  return { prompt: 0, cached: 0, completion: 0, ctxTokens: 0, ctxWindow: 0, ctxPct: 0, trimmed: 0, mode: "trim", speed: 0 };
+}
+const convStats = new Map(); // convId -> stats object
 
-function renderUsage(u) {
+// statsFor returns (creating on demand) the stats slot of a conversation.
+function statsFor(convId) {
+  const id = convId || currentConvId || "";
+  let s = convStats.get(id);
+  if (!s) { s = emptyStats(); if (id) convStats.set(id, s); }
+  return s;
+}
+
+function renderUsage(u, convId) {
   if (!u) return;
-  usageState.prompt = u.prompt_tokens || 0;
-  usageState.cached = u.cached_tokens || 0;
-  usageState.completion = u.completion_tokens || 0;
+  const s = statsFor(convId);
+  s.prompt = u.prompt_tokens || 0;
+  s.cached = u.cached_tokens || 0;
+  s.completion = u.completion_tokens || 0;
   renderUsageTag();
 }
 
-function renderContext(c) {
+function renderContext(c, convId) {
   if (!c) return;
-  usageState.ctxTokens = c.tokens || 0;
-  usageState.ctxWindow = c.window || 0;
-  usageState.ctxPct = c.window > 0 ? Math.round((c.tokens / c.window) * 100) : 0;
-  usageState.trimmed = c.trimmed || 0;
-  usageState.mode = c.mode || "trim";
+  const s = statsFor(convId);
+  s.ctxTokens = c.tokens || 0;
+  s.ctxWindow = c.window || 0;
+  s.ctxPct = c.window > 0 ? Math.round((c.tokens / c.window) * 100) : 0;
+  s.trimmed = c.trimmed || 0;
+  s.mode = c.mode || "trim";
   renderUsageTag();
 }
 
+// renderUsageTag paints the stats of the conversation on screen.
 function renderUsageTag() {
   if (!usageTag) return;
-  const s = usageState;
+  const s = statsFor(currentConvId);
   const parts = [];
   if (s.ctxWindow > 0) {
     parts.push(`${t("ctxUsage")} ${fmtNum(s.ctxTokens)}/${fmtNum(s.ctxWindow)} (${s.ctxPct}%)`);
@@ -612,10 +643,40 @@ function renderUsageTag() {
     parts.push(`${t("ctxCache")} ${rate}%`);
   }
   if (s.speed > 0) parts.push(`${s.speed} tok/s`);
-  if (!parts.length) { usageTag.classList.add("hidden"); return; }
+  if (!parts.length) { usageTag.classList.add("hidden"); usageTag.textContent = ""; return; }
   usageTag.textContent = parts.join(" · ");
   usageTag.title = `prompt ${s.prompt} (cached ${s.cached}) · completion ${s.completion}`;
   usageTag.classList.remove("hidden");
+}
+
+// refreshConvContext asks the server for the context usage of the open
+// conversation branch, so the header is right as soon as a conversation is
+// opened (a fresh page load has no run events to learn from).
+async function refreshConvContext() {
+  const convId = currentConvId;
+  if (!convId) { renderUsageTag(); return; }
+  // A running conversation reports its own (more accurate) numbers; only take
+  // the window from the server then, so switching back to a live run does not
+  // replace them with an estimate.
+  const running = !!(inflight && inflight.convId === convId);
+  try {
+    const node = leafId();
+    const url = `/api/conversations/${encodeURIComponent(convId)}/context` + (node ? `?node=${encodeURIComponent(node)}` : "");
+    const c = await (await fetch(url)).json();
+    if (currentConvId !== convId || !c) return;
+    const s = statsFor(convId);
+    if (running && s.ctxTokens > 0) {
+      if (c.window) {
+        s.ctxWindow = c.window;
+        s.ctxPct = Math.round((s.ctxTokens / c.window) * 100);
+      }
+    } else if (c.window) {
+      s.ctxTokens = c.tokens || 0;
+      s.ctxWindow = c.window;
+      s.ctxPct = Math.round((s.ctxTokens / c.window) * 100);
+    }
+    renderUsageTag();
+  } catch (e) { /* header stats are best-effort */ }
 }
 
 function fmtNum(n) {
@@ -848,6 +909,9 @@ function renderMessages() {
   scrollDown();
 }
 
+// Track whether the reader is at the bottom so streaming follows only then.
+messagesEl.addEventListener("scroll", () => { stickToBottom = atBottom(); }, { passive: true });
+
 // fillTimelineList renders (or re-renders) the live timeline items.
 function fillTimelineList(list, timeline) {
   list.innerHTML = "";
@@ -869,10 +933,10 @@ function setBubbleStatus(bubble, inf) {
     renderMarkdown(inf.text, bubble);
   } else {
     bubble.classList.remove("md");
-    const n = (inf.steps || []).length;
-    const elapsed = inf.startedAt ? Math.floor((Date.now() - inf.startedAt) / 1000) : 0;
-    const base = n > 0 ? t("running") + " · " + n : t("running");
-    bubble.textContent = elapsed > 0 ? base + " · " + fmtDuration(elapsed) : base;
+    // Only the placeholder lives here: elapsed time, step count and speed are
+    // shown by the status bar above the bubble, so repeating them here printed
+    // "运行中 · 15s" twice.
+    bubble.textContent = t("running");
     bubble.classList.add("streaming");
   }
 }
@@ -1093,14 +1157,15 @@ function patchInflight() {
 
 // Elapsed-time ticker: refreshes the running bubble + status bar once per
 // second so duration and generation speed count up live even between SSE
-// chunks. Runs for the whole task (not just before the first text), which is
-// what fixes "running but nothing shown".
+// chunks. It is keyed on the in-flight run, NOT on the live DOM refs: a
+// conversation switch clears `live`, and stopping the ticker there froze the
+// elapsed time for the rest of the run.
 let elapsedTimer = null;
 function startElapsedTimer() {
   if (elapsedTimer) return;
   elapsedTimer = setInterval(() => {
-    if (!inflight || !live) { stopElapsedTimer(); return; }
-    if (live.statusBar) renderStatusBar(live.statusBar, inflight);
+    if (!inflight) { stopElapsedTimer(); return; }
+    if (live && live.statusBar) renderStatusBar(live.statusBar, inflight);
     updateSpeed();
   }, 1000);
 }
@@ -1115,7 +1180,9 @@ function updateSpeed() {
   const elapsed = (Date.now() - inflight.startedAt) / 1000;
   const speed = elapsed > 0 && inflight.tokensOut > 0 ? Math.round(inflight.tokensOut / elapsed) : 0;
   inflight.tokPerSec = speed;
-  usageState.speed = speed;
+  // Record the speed on the conversation that is running, not on whichever
+  // conversation happens to be on screen.
+  statsFor(inflight.convId).speed = speed;
   renderUsageTag();
 }
 
@@ -1166,7 +1233,23 @@ function render() {
   renderOverview();
 }
 
-function scrollDown() { messagesEl.scrollTop = messagesEl.scrollHeight; }
+// Auto-scroll only while the user is "stuck" to the bottom. Streaming used to
+// yank the view back down on every delta, so reading earlier messages while the
+// agent worked was impossible.
+let stickToBottom = true;
+const BOTTOM_SLACK = 64; // px
+
+function atBottom() {
+  return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight <= BOTTOM_SLACK;
+}
+
+// scrollDown follows the stream while the user stays at the bottom; pass
+// force=true to jump down regardless (opening a conversation).
+function scrollDown(force) {
+  if (!force && !stickToBottom) return;
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  stickToBottom = true;
+}
 
 /* ---------- data loading -------------------------------------------------- */
 async function loadList() { conversations = await (await fetch("/api/conversations")).json(); renderSidebar(); }
@@ -1179,11 +1262,14 @@ function openConversation(id) {
   forkId = null;
   kbAsk = null;
   branchChoice = {};
+  stickToBottom = true; // opening a conversation always starts at the bottom
   reloadConversation();
 }
 function closeConversation() {
   currentConvId = null; conv = null; activePath = []; forkId = null; branchChoice = {};
+  stickToBottom = true;
   render();
+  renderUsageTag();
 }
 async function reloadConversation() {
   if (!currentConvId) return;
@@ -1191,6 +1277,9 @@ async function reloadConversation() {
   activePath = computePath();
   forkId = null;
   render();
+  // Header stats are per conversation: show this one's usage right away.
+  renderUsageTag();
+  refreshConvContext();
 }
 async function createConversation() {
   const c = await (await fetch("/api/conversations", { method: "POST" })).json();
@@ -1253,7 +1342,7 @@ async function send(opts = {}) {
   const skill = pendingSkill;
   pendingSkill = null;
 
-  inflight = { userText: (swarm ? "/swarm " : "") + (text || "(attachment)"), text: "", thinking: "", steps: [], timeline: [], status: "running", startedAt: Date.now(), tokensOut: 0, tokPerSec: 0, swarm: swarm ? { task: text, phase: "starting", subtasks: [], statuses: {} } : null };
+  inflight = { convId, userText: (swarm ? "/swarm " : "") + (text || "(attachment)"), text: "", thinking: "", steps: [], timeline: [], status: "running", startedAt: Date.now(), tokensOut: 0, tokPerSec: 0, swarm: swarm ? { task: text, phase: "starting", subtasks: [], statuses: {} } : null };
   activeConvId = convId;
 
   setBusy(true);
@@ -1356,8 +1445,8 @@ async function send(opts = {}) {
             }
             changed = true;
           }
-          else if (ev.type === "usage") { renderUsage(ev.data); if (inflight && ev.data && ev.data.completion_tokens) { inflight.tokensOut = ev.data.completion_tokens; } updateSpeed(); }
-          else if (ev.type === "context") { renderContext(ev.data); }
+          else if (ev.type === "usage") { renderUsage(ev.data, convId); if (inflight && ev.data && ev.data.completion_tokens) { inflight.tokensOut = ev.data.completion_tokens; } updateSpeed(); }
+          else if (ev.type === "context") { renderContext(ev.data, convId); }
           else if (ev.type === "error") { shownError = true; inflight.status = "error"; inflight.text = (inflight.text || t("error")) + ev.message; changed = true; }
           else if (ev.type === "kb_ask") { kbAsk = { convId, kb: ev.data.kb, assistantId: null }; changed = true; }
           else if (ev.type === "done") { doneIds = ev; }
@@ -1379,6 +1468,10 @@ async function send(opts = {}) {
   } finally {
     setBusy(false);
     stopElapsedTimer();
+    // The run is over: drop its speed from the header instead of leaving a
+    // stale "N tok/s" next to the token counts.
+    statsFor(convId).speed = 0;
+    renderUsageTag();
     inflight = null;
     activeConvId = null;
     live = null;
@@ -1499,11 +1592,54 @@ function readFiles(files) {
 /* ---------- @-mentions, /commands and input highlighting ----------------- */
 const COMMANDS = [{ cmd: "/swarm", label: "swarm" }];
 
+// Mention menu state: the items currently shown and the keyboard-highlighted
+// one, so Up/Down/Enter/Tab behave like a normal completion popup instead of
+// Enter sending a half-typed "@Ra" or "|Ra".
+let mentionItems = [];
+let mentionActive = -1;
+
+function hideMentionMenu() {
+  mentionMenu.classList.add("hidden");
+  mentionItems = [];
+  mentionActive = -1;
+}
+
+// setMentionItems fills the menu and wires the items to their pick handlers.
+function setMentionItems(items) {
+  mentionMenu.innerHTML = "";
+  mentionItems = items;
+  mentionActive = -1;
+  items.forEach((it, i) => {
+    const div = document.createElement("div");
+    div.className = "mention-item";
+    div.textContent = it.label;
+    div.addEventListener("mousemove", () => setMentionActive(i, false));
+    div.addEventListener("mousedown", (e) => { e.preventDefault(); it.pick(); });
+    mentionMenu.appendChild(div);
+  });
+}
+
+function setMentionActive(i, scroll) {
+  if (!mentionItems.length) return;
+  mentionActive = (i + mentionItems.length) % mentionItems.length;
+  [...mentionMenu.children].forEach((el, n) => el.classList.toggle("active", n === mentionActive));
+  if (scroll !== false) {
+    const el = mentionMenu.children[mentionActive];
+    if (el) el.scrollIntoView({ block: "nearest" });
+  }
+}
+
+// showMenuAtInput parks the menu just above the composer input, clamped to the
+// viewport so a long list can neither run off-screen nor be cut off.
 function showMenuAtInput() {
   mentionMenu.classList.remove("hidden");
   const rect = inputEl.getBoundingClientRect();
-  mentionMenu.style.left = rect.left + "px";
-  mentionMenu.style.top = (rect.top - mentionMenu.offsetHeight - 6) + "px";
+  const w = mentionMenu.offsetWidth || 240;
+  let left = Math.min(Math.max(8, rect.left), window.innerWidth - w - 8);
+  let top = rect.top - mentionMenu.offsetHeight - 6;
+  if (top < 8) top = Math.min(rect.bottom + 6, window.innerHeight - mentionMenu.offsetHeight - 8);
+  mentionMenu.style.left = Math.round(left) + "px";
+  mentionMenu.style.top = Math.round(top) + "px";
 }
 
 function updateCommandMenu() {
@@ -1516,16 +1652,13 @@ function updateCommandMenu() {
   if (am) {
     const q = am[1].toLowerCase();
     const matches = skills.filter((s) => s.name.toLowerCase().includes(q)).slice(0, 6);
-    if (!matches.length) { mentionMenu.classList.add("hidden"); return; }
-    mentionMenu.innerHTML = "";
-    for (const s of matches) {
-      const item = document.createElement("div");
-      item.className = "mention-item";
-      item.textContent = "@" + s.name + " · " + (s.description || "");
-      item.addEventListener("mousedown", (e) => { e.preventDefault(); chooseSkill(s, am.index); });
-      mentionMenu.appendChild(item);
-    }
+    if (!matches.length) { hideMentionMenu(); return; }
+    setMentionItems(matches.map((s) => ({
+      label: "@" + s.name + " · " + (s.description || ""),
+      pick: () => chooseSkill(s, am.index),
+    })));
     showMenuAtInput();
+    setMentionActive(0, false);
     return;
   }
 
@@ -1534,81 +1667,137 @@ function updateCommandMenu() {
   if (cm) {
     const q = cm[1].toLowerCase();
     const matches = COMMANDS.filter((c) => c.cmd.slice(1).startsWith(q));
-    if (!matches.length) { mentionMenu.classList.add("hidden"); return; }
-    mentionMenu.innerHTML = "";
-    for (const c of matches) {
-      const item = document.createElement("div");
-      item.className = "mention-item";
-      item.textContent = c.cmd + " — " + st(c.label);
-      item.addEventListener("mousedown", (e) => { e.preventDefault(); chooseCommand(c, 0); });
-      mentionMenu.appendChild(item);
-    }
+    if (!matches.length) { hideMentionMenu(); return; }
+    setMentionItems(matches.map((c) => ({
+      label: c.cmd + " — " + st(c.label),
+      pick: () => chooseCommand(c, 0),
+    })));
     showMenuAtInput();
+    setMentionActive(0, false);
     return;
   }
 
   // | knowledge base (suffix form)
   const km = before.match(/\|([\p{L}\p{N}_-]*)$/u);
   if (km) {
-    if (!kbList.length) { mentionMenu.classList.add("hidden"); return; }
+    if (!kbList.length) { hideMentionMenu(); return; }
     const q = km[1].toLowerCase();
     const matches = kbList.filter((k) => k.name.toLowerCase().includes(q)).slice(0, 8);
-    if (!matches.length) { mentionMenu.classList.add("hidden"); return; }
-    mentionMenu.innerHTML = "";
-    for (const k of matches) {
-      const item = document.createElement("div");
-      item.className = "mention-item";
-      item.textContent = "|" + k.name + " — " + t("kbDocs").replace("{n}", k.docs);
-      item.addEventListener("mousedown", (e) => { e.preventDefault(); chooseKB(k, km.index); });
-      mentionMenu.appendChild(item);
-    }
+    if (!matches.length) { hideMentionMenu(); return; }
+    setMentionItems(matches.map((k) => ({
+      label: "|" + k.name + " — " + t("kbDocs").replace("{n}", k.docs),
+      pick: () => chooseKB(k, km.index),
+    })));
     showMenuAtInput();
+    setMentionActive(0, false);
     return;
   }
 
-  mentionMenu.classList.add("hidden");
+  hideMentionMenu();
+}
+
+// menuKey handles keys while the mention menu is open. Returns true when the
+// key was consumed (so Enter picks instead of sending).
+function menuKey(e) {
+  if (mentionMenu.classList.contains("hidden") || !mentionItems.length) return false;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    const dir = e.key === "ArrowDown" ? 1 : -1;
+    setMentionActive((mentionActive < 0 ? (dir > 0 ? 0 : -1) : mentionActive + dir), true);
+    return true;
+  }
+  if (e.key === "Enter" || e.key === "Tab") {
+    const it = mentionItems[mentionActive >= 0 ? mentionActive : 0];
+    if (!it) return false;
+    it.pick();
+    return true;
+  }
+  if (e.key === "Escape") { hideMentionMenu(); return true; }
+  return false;
+}
+
+// placeCaretAfter puts the caret right after a freshly inserted token.
+function placeCaretAfter(pos) {
+  inputEl.focus();
+  inputEl.setSelectionRange(pos, pos);
 }
 
 function chooseKB(k, pipeIndex) {
   const text = inputEl.value;
-  inputEl.value = text.slice(0, pipeIndex) + "|" + k.name;
-  mentionMenu.classList.add("hidden");
+  const caret = inputEl.selectionStart;
+  // Replace only the partial "|xxx" being completed, keep the rest of the text,
+  // and put the selector at the end: the server only honours a trailing "|kb",
+  // so inserting it mid-sentence would silently do nothing.
+  const head = (text.slice(0, pipeIndex) + text.slice(caret)).replace(/\s+$/, "");
+  // Trailing space closes the menu: the "|kb" token is complete now.
+  const insert = (head ? " " : "") + "|" + k.name + " ";
+  inputEl.value = head + insert;
+  hideMentionMenu();
   renderInputHighlight();
-  inputEl.focus();
-  inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
+  placeCaretAfter(inputEl.value.length);
 }
 
 function chooseSkill(s, atIndex) {
   const text = inputEl.value;
-  inputEl.value = text.slice(0, atIndex) + "@" + s.name + " " + text.slice(inputEl.selectionStart);
+  const insert = "@" + s.name + " ";
+  const caret = inputEl.selectionStart;
+  inputEl.value = text.slice(0, atIndex) + insert + text.slice(caret);
   pendingSkill = s.name;
-  mentionMenu.classList.add("hidden");
+  hideMentionMenu();
   renderInputHighlight();
-  inputEl.focus();
+  placeCaretAfter(atIndex + insert.length);
 }
 
 function chooseCommand(c, atIndex) {
   const text = inputEl.value;
-  inputEl.value = text.slice(0, atIndex) + c.cmd + " " + text.slice(inputEl.selectionStart);
-  mentionMenu.classList.add("hidden");
+  const insert = c.cmd + " ";
+  const caret = inputEl.selectionStart;
+  inputEl.value = text.slice(0, atIndex) + insert + text.slice(caret);
+  hideMentionMenu();
   renderInputHighlight();
-  inputEl.focus();
+  placeCaretAfter(atIndex + insert.length);
 }
 
-// renderInputHighlight paints /command (light blue) and @skill (light yellow)
-// behind the transparent-background textarea.
+// renderInputHighlight paints /command (light blue), @skill (light yellow) and
+// |knowledge-base (light green) behind the transparent-background textarea.
+//
+// Only tokens that actually do something are painted: "/x" is a command only at
+// the very start of the message, "@x" only when a skill with that name exists,
+// "|x" only when a knowledge base with that name exists, and a token must start
+// at a word boundary — so "/Users" in a path, "@b" in a@b.com, and "|x" inside
+// ordinary text/code stay plain text instead of turning into misleading chips.
 function renderInputHighlight() {
   const text = inputEl.value;
   inputHighlight.innerHTML = "";
-  const re = /(\/[\w-]+)|(@[\w-]+)|(\|[\w\u4e00-\u9fa5_-]+)/g;
+  if (!text) { inputHighlight.appendChild(document.createTextNode(" ")); return; }
+
+  const skillNames = new Set(skills.map((s) => s.name.toLowerCase()));
+  const kbNames = new Set(kbList.map((k) => k.name.toLowerCase()));
+  const cmdNames = COMMANDS.map((c) => c.cmd);
+
+  const re = /(^|[\s(（[{,，;；:"'“])([/@|][\w\-\u4e00-\u9fa5]+)/g;
   let last = 0, m;
   while ((m = re.exec(text)) !== null) {
-    if (m.index > last) inputHighlight.appendChild(document.createTextNode(text.slice(last, m.index)));
-    const span = document.createElement("span");
-    span.className = m[0].startsWith("/") ? "hl-cmd" : m[0].startsWith("@") ? "hl-skill" : "hl-kb";
-    span.textContent = m[0];
-    inputHighlight.appendChild(span);
-    last = m.index + m[0].length;
+    const token = m[2];
+    const tokenStart = m.index + m[1].length;
+    let cls = "";
+    if (token.startsWith("/")) {
+      // Commands only act at the start of the message.
+      if (tokenStart === 0 && cmdNames.some((c) => c === token || c.startsWith(token))) cls = "hl-cmd";
+    } else if (token.startsWith("@")) {
+      if (skillNames.has(token.slice(1).toLowerCase())) cls = "hl-skill";
+    } else if (token.startsWith("|")) {
+      if (kbNames.has(token.slice(1).toLowerCase())) cls = "hl-kb";
+    }
+    if (tokenStart > last) inputHighlight.appendChild(document.createTextNode(text.slice(last, tokenStart)));
+    if (cls) {
+      const span = document.createElement("span");
+      span.className = cls;
+      span.textContent = token;
+      inputHighlight.appendChild(span);
+    } else {
+      inputHighlight.appendChild(document.createTextNode(token));
+    }
+    last = tokenStart + token.length;
   }
   if (last < text.length) inputHighlight.appendChild(document.createTextNode(text.slice(last)));
   inputHighlight.appendChild(document.createTextNode(" ")); // keep wrap in sync
@@ -2022,6 +2211,18 @@ async function confirmKB(action) {
   await send({ text: action === "use" ? t("kbUse") : t("kbDeny"), kbConfirm: action });
 }
 
+// parseTokenCount reads a token count typed by a human: "1000000", "1,000,000",
+// "1m", "128k", "32 K". Returns NaN when the text is not a count, so the caller
+// can complain instead of silently substituting a default.
+function parseTokenCount(raw) {
+  const s = String(raw == null ? "" : raw).trim().toLowerCase().replace(/[\s,_]/g, "");
+  if (!s) return NaN;
+  const m = s.match(/^(\d+(?:\.\d+)?)([km])?$/);
+  if (!m) return NaN;
+  const mult = m[2] === "m" ? 1e6 : m[2] === "k" ? 1e3 : 1;
+  return Math.round(parseFloat(m[1]) * mult);
+}
+
 async function saveSettings() {
   let tools = [];
   const raw = $("cfgTools").value.trim();
@@ -2029,13 +2230,28 @@ async function saveSettings() {
     try { tools = JSON.parse(raw); if (!Array.isArray(tools)) throw new Error("must be an array"); }
     catch (e) { alert(e.message); return; }
   }
+  // Numeric fields are validated instead of falling back to a default: a typed
+  // "1M" (or an emptied field) used to be written as 32768 without a word,
+  // which is why a configured million-token window showed up as 32k.
+  const ctxWindow = parseTokenCount($("cfgContextWindow").value);
+  if (!Number.isFinite(ctxWindow) || ctxWindow < 1024) {
+    alert(t("invalidNumber") + "\n" + t("contextWindow"));
+    $("cfgContextWindow").focus();
+    return;
+  }
+  const maxTokens = parseTokenCount($("cfgMaxTokens").value);
+  if (!Number.isFinite(maxTokens) || maxTokens < 0) {
+    alert(t("invalidNumber") + "\n" + t("maxTokens"));
+    $("cfgMaxTokens").focus();
+    return;
+  }
   const cfg = {
     provider: $("cfgProvider").value,
     model: config.model,
     base_url: $("cfgBase").value.trim(),
     protocol: $("cfgProtocol").value,
     api_key: $("cfgKey").value.trim(),
-    max_tokens: parseInt($("cfgMaxTokens").value, 10) || 8192,
+    max_tokens: maxTokens,
     max_iterations: parseInt($("cfgMaxIterations").value, 10) || 0,
     system_prompt: $("cfgSystem").value,
     reasoning_effort: reasoningLevel,
@@ -2046,7 +2262,7 @@ async function saveSettings() {
     memory_max: parseInt($("cfgMemoryMax").value, 10) || 0,
     kb_ask: isSwitchOn("cfgKbAsk"),
     search_enabled: isSwitchOn("cfgSearch"),
-    context_window: parseInt($("cfgContextWindow").value, 10) || 32768,
+    context_window: ctxWindow,
     context_mode: $("cfgContextMode").value || "trim",
     context_threshold: parseInt($("cfgContextThreshold").value, 10) || 80,
   };
@@ -2064,6 +2280,8 @@ async function saveSettings() {
     renderSkillsList();
     render();
     overlay.classList.add("hidden");
+    // The window/threshold changed, so the header's ctx numbers must follow.
+    refreshConvContext();
   } else {
     alert(t("error") + (await r1.text()) + " | " + (await r2.text()));
   }
@@ -2252,6 +2470,8 @@ async function saveKey() {
 /* ---------- events -------------------------------------------------------- */
 sendBtn.addEventListener("click", send);
 inputEl.addEventListener("keydown", (e) => {
+  // While a completion menu is open, its keys win over "send".
+  if (menuKey(e)) { e.preventDefault(); return; }
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
 inputEl.addEventListener("input", () => { updateCommandMenu(); renderInputHighlight(); });
@@ -2311,19 +2531,24 @@ attachBtn.addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", () => { readFiles(fileInput.files); fileInput.value = ""; });
 ["dragover", "dragenter"].forEach((ev) => document.body.addEventListener(ev, (e) => e.preventDefault()));
 document.body.addEventListener("drop", (e) => { e.preventDefault(); if (e.dataTransfer.files.length) readFiles(e.dataTransfer.files); });
-document.addEventListener("click", (e) => { if (!mentionMenu.contains(e.target)) mentionMenu.classList.add("hidden"); if (!e.target.closest("#ctxMenu")) hideConvMenu(); });
+document.addEventListener("click", (e) => { if (!mentionMenu.contains(e.target)) hideMentionMenu(); if (!e.target.closest("#ctxMenu")) hideConvMenu(); });
+// A fixed-position popup has to follow the anchor: close it when the window
+// resizes or the conversation scrolls instead of leaving it stranded.
+window.addEventListener("resize", hideMentionMenu);
+messagesEl.addEventListener("scroll", hideMentionMenu, { passive: true });
 
 $("testConn").addEventListener("click", async () => {
   const res = $("testResult");
   res.textContent = "";
   res.appendChild(spinnerEl("sm"));
   res.style.color = "";
+  const testMax = parseTokenCount($("cfgMaxTokens").value);
   const cfg = {
     model: config.model,
     base_url: $("cfgBase").value.trim(),
     protocol: $("cfgProtocol").value,
     api_key: $("cfgKey").value.trim(),
-    max_tokens: parseInt($("cfgMaxTokens").value, 10) || 8192,
+    max_tokens: Number.isFinite(testMax) ? testMax : 0,
   };
   try {
     const r = await fetch("/api/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(cfg) });

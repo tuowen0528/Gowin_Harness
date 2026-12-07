@@ -234,3 +234,37 @@ func TestConfigPromptMigration(t *testing.T) {
 		t.Fatalf("custom prompt changed: %q err=%v", cfg2.SystemPrompt, err)
 	}
 }
+
+// --- context budget tests ---
+
+// TestContextBudgetReserveCapped: a max_tokens larger than the window must not
+// eat the history budget (the default 131072 reserve against a 32768 window
+// used to leave a negative budget and fall back to half the window).
+func TestContextBudgetReserveCapped(t *testing.T) {
+	cfg := defaultConfig() // window 32768, max_tokens 131072, threshold 80
+	win := contextWindow(cfg)
+	if win != 32768 {
+		t.Fatalf("window: %d", win)
+	}
+	if got, want := contextBudget(cfg, win), 32768*80/100-32768/4; got != want {
+		t.Fatalf("budget: got %d want %d", got, want)
+	}
+	// An explicit million-token window with a normal output cap keeps its budget.
+	cfg.ContextWindow = 1000000
+	cfg.MaxTokens = 8000
+	win = contextWindow(cfg)
+	if win != 1000000 {
+		t.Fatalf("window: %d", win)
+	}
+	if got, want := contextBudget(cfg, win), 1000000*80/100-8000; got != want {
+		t.Fatalf("budget: got %d want %d", got, want)
+	}
+	// Window 0 means the 32k default, never zero-sized.
+	cfg.ContextWindow = 0
+	if win := contextWindow(cfg); win != 32768 {
+		t.Fatalf("default window: %d", win)
+	}
+	if b := contextBudget(cfg, contextWindow(cfg)); b < 1024 {
+		t.Fatalf("degenerate budget: %d", b)
+	}
+}

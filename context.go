@@ -9,6 +9,41 @@ import (
 // cutoffs (never split a tool-call/tool-result pair), and optional LLM
 // summarization of the trimmed-away history.
 
+// contextWindow resolves the effective context window (0 = the 32k default).
+func contextWindow(cfg Config) int {
+	if cfg.ContextWindow > 0 {
+		return cfg.ContextWindow
+	}
+	return 32768
+}
+
+// contextBudget splits the window between conversation history and the reply.
+//
+// The output reserve is capped at a quarter of the window: with the default
+// config (window 32768, max_tokens 131072) reserving the full max_tokens made
+// the budget negative, which used to fall back to window/2 = 16384 — half of
+// the context the user configured. Capping the reserve keeps a large
+// max_tokens from eating the history budget.
+func contextBudget(cfg Config, window int) int {
+	if window <= 0 {
+		window = 32768
+	}
+	threshold := cfg.ContextThreshold
+	if threshold <= 0 || threshold > 100 {
+		threshold = 80
+	}
+	budget := window * threshold / 100
+	reserve := cfg.MaxTokens
+	if reserve <= 0 || reserve > window/4 {
+		reserve = window / 4
+	}
+	budget -= reserve
+	if budget < 1024 {
+		budget = window / 2
+	}
+	return budget
+}
+
 // estimateTokens approximates the token count of s. English averages ~4 chars
 // per token; CJK averages ~1.5 chars per token. We count CJK runes separately
 // and divide the rest by 4. Good enough for budget decisions.
