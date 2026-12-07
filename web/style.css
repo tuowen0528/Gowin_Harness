@@ -257,7 +257,15 @@ button.block { width: 100%; }
 
 .msg { display: flex; }
 .msg.user { justify-content: flex-end; }
-.msg.assistant { justify-content: flex-start; }
+/* Assistant messages stack their children vertically: the run-status line has
+   to sit above the bubble, not beside it. With the default row direction the
+   status bar and the bubble were laid out side by side, so "running · 12s ·
+   3 tok/s" showed up to the left of the bubble as if it were message text. */
+.msg.assistant {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
 
 .bubble {
   max-width: 76%;
@@ -916,10 +924,14 @@ footer textarea { flex: 1; resize: none; }
   font-size: var(--fs-caption);
   color: var(--label3);
   font-family: var(--font-mono);
-  padding: 2px 2px 4px;
+  /* Left inset 0 so the status line lines up with the bubble's left edge;
+     the bottom padding is the gap to the bubble below it. */
+  padding: 2px 0 4px;
   display: flex;
   align-items: center;
   gap: 6px;
+  /* Shrink to the text instead of stretching across the message column. */
+  align-self: flex-start;
 }
 .status-bar.hidden { display: none; }
 
