@@ -1968,20 +1968,39 @@ async function saveKBIndex() {
 async function generateKBIndex() {
   if (!kbCurrent) return;
   const btn = $("kbGenIndex");
+  const label = t("kbGen");
+  const started = Date.now();
+  // The server answers only after the whole index has been written, so a slow
+  // (or stalled) provider used to leave a bare spinner that looked frozen.
+  // Paint the elapsed seconds next to it so the button is visibly alive.
+  const paint = () => {
+    btn.textContent = "";
+    btn.appendChild(spinnerEl("sm"));
+    const el = document.createElement("span");
+    el.textContent = label + " " + Math.floor((Date.now() - started) / 1000) + "s";
+    btn.appendChild(el);
+  };
   btn.disabled = true;
-  btn.textContent = "";
-  btn.appendChild(spinnerEl("sm"));
+  paint();
+  const timer = setInterval(paint, 1000);
   try {
     const r = await fetch(`/api/kb/${encodeURIComponent(kbCurrent)}/generate`, { method: "POST" });
-    const j = await r.json();
+    const raw = await r.text();
+    let j = {};
+    try { j = JSON.parse(raw); } catch (e) { j = { error: raw }; }
     if (r.ok) {
       $("kbIndexEdit").value = j.content || "";
     } else {
-      alert(t("error") + (j.error || ""));
+      alert(t("error") + (j.error || (r.status + " " + r.statusText)));
     }
+  } catch (e) {
+    // Connection-level failure (server gone, request aborted): without this
+    // catch the rejection went unhandled and the modal silently did nothing.
+    alert(t("error") + (e && e.message ? e.message : String(e)));
   } finally {
+    clearInterval(timer);
     btn.disabled = false;
-    btn.textContent = t("kbGen");
+    btn.textContent = label;
   }
 }
 

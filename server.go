@@ -400,17 +400,30 @@ func (s *server) handleKBIndex(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// kbGenerateTimeout bounds one index-generation call. Without it a provider
+// that accepts the request and then goes quiet leaves the HTTP request - and
+// the "AI generate index" spinner - hanging with no error at all.
+const kbGenerateTimeout = 5 * time.Minute
+
 func (s *server) handleKBGenerate(w http.ResponseWriter, r *http.Request) {
 	name := sanitizeKBName(r.PathValue("name"))
 	s.mu.Lock()
 	cfg := s.cfg
 	s.mu.Unlock()
-	content, err := kbGenerateIndex(r.Context(), newProvider(cfg), s.kbRoot, name)
+	if cfg.BaseURL == "" {
+		http.Error(w, "no base URL configured — open Settings", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), kbGenerateTimeout)
+	defer cancel()
+	start := time.Now()
+	content, err := kbGenerateIndex(ctx, newProvider(cfg), s.kbRoot, name)
 	if err != nil {
+		logf("KB", "index generation failed for %s: %v", name, err)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	logf("KB", "index generated for %s (%d bytes)", name, len(content))
+	logf("KB", "index generated for %s (%d bytes in %s)", name, len(content), time.Since(start).Round(time.Millisecond))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "content": content})
 }
 

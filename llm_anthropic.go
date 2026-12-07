@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -172,9 +173,7 @@ type anthropicEvent struct {
 		PartialJSON string `json:"partial_json"`
 		StopReason  string `json:"stop_reason"`
 	} `json:"delta"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error"`
+	Error *apiError `json:"error"`
 	// Usage is reported on message_start and message_delta events.
 	Usage *struct {
 		InputTokens              int `json:"input_tokens"`
@@ -182,6 +181,19 @@ type anthropicEvent struct {
 		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 	} `json:"usage"`
+}
+
+// anthropicResponse is a non-streamed messages body (some relays ignore
+// stream:true and answer with this).
+type anthropicResponse struct {
+	Type    string           `json:"type"`
+	Content []anthropicBlock `json:"content"`
+	Usage   *struct {
+		InputTokens          int `json:"input_tokens"`
+		OutputTokens         int `json:"output_tokens"`
+		CacheReadInputTokens int `json:"cache_read_input_tokens"`
+	} `json:"usage"`
+	Error *apiError `json:"error"`
 }
 
 func (p *anthropicProvider) Stream(ctx context.Context, messages []Message, tools []Tool,
@@ -214,6 +226,10 @@ func (p *anthropicProvider) Stream(ctx context.Context, messages []Message, tool
 		return "", nil, nil, err
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var idleFired atomic.Bool
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/messages", bytes.NewReader(reqBytes))
 	if err != nil {
 		return "", nil, nil, err
@@ -224,6 +240,9 @@ func (p *anthropicProvider) Stream(ctx context.Context, messages []Message, tool
 
 	resp, err := p.http.Do(req)
 	if err != nil {
+		if idleFired.Load() {
+			return "", nil, nil, stalledError()
+		}
 		return "", nil, nil, err
 	}
 	defer resp.Body.Close()
@@ -233,18 +252,63 @@ func (p *anthropicProvider) Stream(ctx context.Context, messages []Message, tool
 		return "", nil, nil, fmt.Errorf("API error %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 
+	// Watchdog: a stalled stream must fail instead of blocking until the HTTP
+	// client's blanket timeout.
+	watched, stopWatch := idleWatch(resp.Body, func() {
+		idleFired.Store(true)
+		cancel()
+	})
+	defer stopWatch()
+
+	var content string
+	var toolCalls []ToolCall
+	var usage *Usage
+
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		content, toolCalls, usage, err = consumeAnthropicSSE(watched, onText, onThinking)
+	} else {
+		raw, rerr := io.ReadAll(io.LimitReader(watched, maxCompletionBytes))
+		if rerr != nil {
+			if idleFired.Load() {
+				return "", nil, nil, stalledError()
+			}
+			return "", nil, nil, rerr
+		}
+		if looksLikeSSE(raw) {
+			content, toolCalls, usage, err = consumeAnthropicSSE(bytes.NewReader(raw), onText, onThinking)
+		} else {
+			content, toolCalls, usage, err = decodeAnthropicBody(raw)
+			if err == nil && onText != nil && content != "" {
+				onText(content)
+			}
+		}
+	}
+	if err != nil {
+		if idleFired.Load() {
+			return content, toolCalls, usage, stalledError()
+		}
+		return content, toolCalls, usage, err
+	}
+	return content, toolCalls, usage, nil
+}
+
+// consumeAnthropicSSE reads one Anthropic Messages event stream.
+func consumeAnthropicSSE(r io.Reader, onText func(string), onThinking func(string)) (string, []ToolCall, *Usage, error) {
 	var content strings.Builder
 	toolCalls := map[int]*ToolCall{}
 	var usage *Usage
 
-	scanner := bufio.NewScanner(resp.Body)
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "data:") {
-			continue
+			continue // event: headers, comments, blank separators
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
 		var ev anthropicEvent
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			continue
@@ -287,19 +351,55 @@ func (p *anthropicProvider) Stream(ctx context.Context, messages []Message, tool
 			}
 		case "error":
 			if ev.Error != nil {
-				return content.String(), nil, nil, errors.New(ev.Error.Message)
+				return content.String(), collectToolCalls(toolCalls), usage, ev.Error
 			}
+			return content.String(), collectToolCalls(toolCalls), usage, errors.New("provider stream reported an error")
 		}
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		return "", nil, nil, err
+		// Keep whatever arrived: a stalled or broken stream still has a partial
+		// answer worth showing.
+		return content.String(), collectToolCalls(toolCalls), usage, err
 	}
+	return content.String(), collectToolCalls(toolCalls), usage, nil
+}
 
-	result := make([]ToolCall, 0, len(toolCalls))
-	for i := 0; i < len(toolCalls); i++ {
-		if call := toolCalls[i]; call != nil {
-			result = append(result, *call)
+// decodeAnthropicBody parses a non-streamed messages body.
+func decodeAnthropicBody(raw []byte) (string, []ToolCall, *Usage, error) {
+	var out anthropicResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", nil, nil, fmt.Errorf("provider returned a non-JSON body: %s", snippet(raw))
+	}
+	if out.Error != nil {
+		return "", nil, nil, fmt.Errorf("provider error: %s", out.Error.Error())
+	}
+	var text strings.Builder
+	var calls []ToolCall
+	for _, blk := range out.Content {
+		switch blk.Type {
+		case "text":
+			text.WriteString(blk.Text)
+		case "tool_use":
+			var args string
+			if b, err := json.Marshal(blk.Input); err == nil {
+				args = string(b)
+			}
+			call := ToolCall{ID: blk.ID, Type: "function"}
+			call.Function.Name = blk.Name
+			call.Function.Arguments = args
+			calls = append(calls, call)
 		}
 	}
-	return content.String(), result, usage, nil
+	if text.Len() == 0 && len(calls) == 0 {
+		return "", nil, nil, fmt.Errorf("provider returned an empty completion: %s", snippet(raw))
+	}
+	var usage *Usage
+	if out.Usage != nil {
+		usage = &Usage{
+			PromptTokens:     out.Usage.InputTokens,
+			CompletionTokens: out.Usage.OutputTokens,
+			CachedTokens:     out.Usage.CacheReadInputTokens,
+		}
+	}
+	return text.String(), calls, usage, nil
 }

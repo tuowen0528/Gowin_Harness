@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -78,6 +79,29 @@ func toOpenAIMessages(msgs []Message) []openAIMessage {
 	return out
 }
 
+// apiError is an error object as reported by OpenAI-compatible endpoints,
+// either instead of an HTTP error status or inside an already-open stream.
+type apiError struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    any    `json:"code"`
+}
+
+// Error renders the provider's message, with its type when present.
+func (e *apiError) Error() string {
+	if e == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(e.Message)
+	if msg == "" {
+		msg = strings.TrimSpace(e.Type)
+	}
+	if t := strings.TrimSpace(e.Type); t != "" && t != msg {
+		return msg + " (" + t + ")"
+	}
+	return msg
+}
+
 // streamChunk is one SSE data payload from the streaming endpoint.
 type streamChunk struct {
 	Choices []struct {
@@ -105,7 +129,36 @@ type streamChunk struct {
 			CachedTokens int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
+	// Error is what relays send for an upstream failure *after* they already
+	// answered 200 and opened the stream. Ignoring it left the reader waiting
+	// for chunks that never arrive (the "AI generate index hangs" bug).
+	Error *apiError `json:"error"`
 }
+
+// completionResponse is a non-streamed chat.completion body. Some relays and
+// proxies ignore stream:true and answer with this instead.
+type completionResponse struct {
+	Choices []struct {
+		Message struct {
+			Content          string     `json:"content"`
+			ReasoningContent string     `json:"reasoning_content"`
+			Refusal          string     `json:"refusal"`
+			ToolCalls        []ToolCall `json:"tool_calls"`
+		} `json:"message"`
+		Text string `json:"text"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		PromptTokensDetails struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+	} `json:"usage"`
+	Error *apiError `json:"error"`
+}
+
+// maxCompletionBytes caps a non-streamed body we are willing to buffer.
+const maxCompletionBytes = 64 << 20
 
 func (p *openaiProvider) Stream(ctx context.Context, messages []Message, tools []Tool,
 	onText func(string), onThinking func(string)) (string, []ToolCall, *Usage, error) {
@@ -126,6 +179,10 @@ func (p *openaiProvider) Stream(ctx context.Context, messages []Message, tools [
 		return "", nil, nil, err
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var idleFired atomic.Bool
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/chat/completions", bytes.NewReader(reqBytes))
 	if err != nil {
 		return "", nil, nil, err
@@ -138,6 +195,9 @@ func (p *openaiProvider) Stream(ctx context.Context, messages []Message, tools [
 
 	resp, err := p.http.Do(req)
 	if err != nil {
+		if idleFired.Load() {
+			return "", nil, nil, stalledError()
+		}
 		return "", nil, nil, err
 	}
 	defer resp.Body.Close()
@@ -147,16 +207,64 @@ func (p *openaiProvider) Stream(ctx context.Context, messages []Message, tools [
 		return "", nil, nil, fmt.Errorf("API error %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 
+	// Watchdog: a stream that stops delivering data ends the request instead of
+	// blocking until the HTTP client's blanket 10-minute timeout.
+	watched, stopWatch := idleWatch(resp.Body, func() {
+		idleFired.Store(true)
+		cancel()
+	})
+	defer stopWatch()
+
+	var content string
+	var toolCalls []ToolCall
+	var usage *Usage
+
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		content, toolCalls, usage, err = consumeOpenAISSE(watched, onText, onThinking)
+	} else {
+		// Not an SSE stream: read it once and handle a plain completion body
+		// (or, if it turns out to be SSE with a wrong content type, parse it).
+		raw, rerr := io.ReadAll(io.LimitReader(watched, maxCompletionBytes))
+		if rerr != nil {
+			if idleFired.Load() {
+				return "", nil, nil, stalledError()
+			}
+			return "", nil, nil, rerr
+		}
+		if looksLikeSSE(raw) {
+			content, toolCalls, usage, err = consumeOpenAISSE(bytes.NewReader(raw), onText, onThinking)
+		} else {
+			content, toolCalls, usage, err = decodeCompletionBody(raw)
+			if err == nil {
+				// Deliver the whole answer in one callback so streaming callers
+				// (chat, swarm) still see it.
+				if onText != nil && content != "" {
+					onText(content)
+				}
+			}
+		}
+	}
+	if err != nil {
+		if idleFired.Load() {
+			return content, toolCalls, usage, stalledError()
+		}
+		return content, toolCalls, usage, err
+	}
+	return content, toolCalls, usage, nil
+}
+
+// consumeOpenAISSE reads one OpenAI-compatible event stream.
+func consumeOpenAISSE(r io.Reader, onText func(string), onThinking func(string)) (string, []ToolCall, *Usage, error) {
 	var content strings.Builder
 	toolCalls := map[int]*ToolCall{}
 	var usage *Usage
 
-	scanner := bufio.NewScanner(resp.Body)
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "data:") {
-			continue
+			continue // blank lines, comments (: keep-alive), event: headers
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
@@ -165,6 +273,11 @@ func (p *openaiProvider) Stream(ctx context.Context, messages []Message, tools [
 		var chunk streamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue
+		}
+		// An error frame mid-stream means nothing else is coming: report it now
+		// instead of waiting for a terminator the relay will never send.
+		if chunk.Error != nil {
+			return content.String(), collectToolCalls(toolCalls), usage, chunk.Error
 		}
 		if chunk.Usage != nil {
 			usage = &Usage{
@@ -202,14 +315,78 @@ func (p *openaiProvider) Stream(ctx context.Context, messages []Message, tools [
 		}
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		return "", nil, nil, err
+		// Keep whatever arrived: a stalled or broken stream still has a partial
+		// answer worth showing.
+		return content.String(), collectToolCalls(toolCalls), usage, err
 	}
+	return content.String(), collectToolCalls(toolCalls), usage, nil
+}
 
-	result := make([]ToolCall, 0, len(toolCalls))
-	for i := 0; i < len(toolCalls); i++ {
-		if call := toolCalls[i]; call != nil {
-			result = append(result, *call)
+// collectToolCalls flattens the indexed accumulator in declaration order.
+func collectToolCalls(m map[int]*ToolCall) []ToolCall {
+	out := make([]ToolCall, 0, len(m))
+	for i := 0; i < len(m); i++ {
+		if call := m[i]; call != nil {
+			out = append(out, *call)
 		}
 	}
-	return content.String(), result, usage, nil
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// looksLikeSSE reports whether a body is an SSE stream despite its declared
+// content type.
+func looksLikeSSE(raw []byte) bool {
+	trimmed := bytes.TrimLeft(raw, " \t\r\n")
+	return bytes.HasPrefix(trimmed, []byte("data:")) || bytes.Contains(raw, []byte("\ndata:"))
+}
+
+// decodeCompletionBody parses a non-streamed chat.completion body, including
+// the 200-with-error shape that relays use for upstream failures.
+func decodeCompletionBody(raw []byte) (string, []ToolCall, *Usage, error) {
+	var out completionResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", nil, nil, fmt.Errorf("provider returned a non-JSON body: %s", snippet(raw))
+	}
+	if out.Error != nil {
+		return "", nil, nil, fmt.Errorf("provider error: %s", out.Error.Error())
+	}
+	if len(out.Choices) == 0 {
+		return "", nil, nil, fmt.Errorf("provider returned no choices: %s", snippet(raw))
+	}
+	choice := out.Choices[0]
+	text := choice.Message.Content
+	if text == "" {
+		text = choice.Text
+	}
+	var usage *Usage
+	if out.Usage != nil {
+		usage = &Usage{
+			PromptTokens:     out.Usage.PromptTokens,
+			CompletionTokens: out.Usage.CompletionTokens,
+			CachedTokens:     out.Usage.PromptTokensDetails.CachedTokens,
+		}
+	}
+	if text == "" && len(choice.Message.ToolCalls) == 0 {
+		if choice.Message.Refusal != "" {
+			return "", nil, nil, fmt.Errorf("provider refused: %s", choice.Message.Refusal)
+		}
+		return "", nil, nil, fmt.Errorf("provider returned an empty completion: %s", snippet(raw))
+	}
+	return text, choice.Message.ToolCalls, usage, nil
+}
+
+// snippet renders a short single-line preview of a provider body for errors.
+func snippet(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 300 {
+		s = cutUTF8(s, 300) + "..."
+	}
+	if s == "" {
+		return "(empty body)"
+	}
+	return s
 }

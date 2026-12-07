@@ -6,12 +6,14 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // uploadedFile is one file from a multipart upload.
@@ -241,14 +243,23 @@ Documents:
 %s`, name, name, b.String())
 
 	var sb strings.Builder
+	var mu sync.Mutex
 	_, _, _, err := p.Stream(ctx, []Message{{Role: "user", Content: prompt}}, nil,
-		func(d string) { sb.WriteString(d) }, func(string) {})
+		func(d string) { mu.Lock(); sb.WriteString(d); mu.Unlock() }, func(string) {})
 	if err != nil {
+		// A watchdog/caller timeout must read as a timeout, not as a raw
+		// "context deadline exceeded" or a silently empty index.
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return "", fmt.Errorf("index generation timed out after %s — check the provider endpoint/key, or add fewer documents", kbGenerateTimeout)
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return "", fmt.Errorf("index generation canceled: %v", err)
+		}
 		return "", err
 	}
 	content := strings.TrimSpace(sb.String())
 	if content == "" {
-		return "", fmt.Errorf("index generation returned empty")
+		return "", fmt.Errorf("index generation returned empty — the provider sent no text (check the model and endpoint)")
 	}
 	if err := kbIndexWrite(root, name, content); err != nil {
 		return "", err

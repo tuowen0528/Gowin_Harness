@@ -1,6 +1,54 @@
 package main
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"io"
+	"time"
+)
+
+// Idle-stream watchdog.
+//
+// http.Client.Timeout bounds a whole response, which for a chat completion can
+// legitimately be minutes. It is the wrong tool for detecting a *dead* stream:
+// when a relay accepts the request (HTTP 200) and then either sends nothing
+// more or stops mid-stream, the reader blocks until that blanket timeout
+// expires — up to ten minutes of a spinner with no error anywhere.
+//
+// streamIdleTimeout instead bounds the gap between two reads of the body, so a
+// stalled provider fails within seconds/tens of seconds with a clear message.
+// It is a var so tests can shorten it.
+var streamIdleTimeout = 120 * time.Second
+
+// idleReader cancels the request when the underlying reader delivers no data
+// for the configured duration.
+type idleReader struct {
+	r     io.Reader
+	timer *time.Timer
+	idle  func()
+}
+
+func (i *idleReader) Read(p []byte) (int, error) {
+	i.timer.Reset(streamIdleTimeout)
+	return i.r.Read(p)
+}
+
+// idleWatch wraps r and returns a stop function. onIdle runs once when no data
+// arrives for streamIdleTimeout (typically: cancel the request context). A
+// non-positive streamIdleTimeout disables the watchdog.
+func idleWatch(r io.Reader, onIdle func()) (io.Reader, func()) {
+	if streamIdleTimeout <= 0 {
+		return r, func() {}
+	}
+	ir := &idleReader{r: r, idle: onIdle}
+	ir.timer = time.AfterFunc(streamIdleTimeout, onIdle)
+	return ir, func() { ir.timer.Stop() }
+}
+
+// stalledError reports a stream that stopped delivering data.
+func stalledError() error {
+	return fmt.Errorf("provider stream stalled: no data for %s (request aborted)", streamIdleTimeout)
+}
 
 // Message mirrors an OpenAI-compatible chat message and is the internal
 // neutral representation used across providers.

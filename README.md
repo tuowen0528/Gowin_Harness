@@ -438,6 +438,7 @@ distinction.
 | Linux `Permission denied` | `chmod +x gowin-linux-amd64` |
 | Model list empty | Check the key/base URL, click **Fetch models** again; you can still type a model id via Custom… |
 | Garbled command output (Windows) | Gowin decodes GBK automatically; if a tool prints binary, use `web_fetch`/files instead |
+| "AI generate index" spins / chat never finishes (third-party relay) | The relay answered 200 and then sent an error object or went silent; Gowin now aborts with the provider's message within seconds — check the endpoint, key and model it names |
 | A tool result looks truncated | Tool output is capped at 1 MB to protect the context |
 
 ## Contributing
