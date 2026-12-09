@@ -86,6 +86,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /api/skills", s.handleSkills)
 	mux.HandleFunc("GET /api/skills/{name}", s.handleSkillGet)
 	mux.HandleFunc("POST /api/skills", s.handleSkillSave)
+	mux.HandleFunc("POST /api/skills/upload", s.handleSkillUpload)
 	mux.HandleFunc("DELETE /api/skills/{name}", s.handleSkillDelete)
 	mux.HandleFunc("GET /api/memory", s.handleMemory)
 	mux.HandleFunc("POST /api/memory", s.handleMemory)
@@ -215,6 +216,43 @@ func (s *server) handleSkillDelete(w http.ResponseWriter, r *http.Request) {
 	s.reloadSkills()
 	logf("SKILL", "deleted skill %s", name)
 	writeJSON(w, http.StatusOK, map[string]string{"ok": "deleted"})
+}
+
+// handleSkillUpload installs a skill from uploaded .md files or archives
+// (.zip/.tar/.tar.gz). Archives are extracted preserving their structure.
+// The skill name is optional; when omitted it is derived from the file name.
+func (s *server) handleSkillUpload(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.FormValue("name")) // empty = derive from filename
+	if err := r.ParseMultipartForm(64 << 20); err != nil {
+		http.Error(w, "upload too large: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	fhs := r.MultipartForm.File["files"]
+	if len(fhs) == 0 {
+		http.Error(w, "no files uploaded", http.StatusBadRequest)
+		return
+	}
+	files := make([]uploadedFile, 0, len(fhs))
+	for _, fh := range fhs {
+		f, err := fh.Open()
+		if err != nil {
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(f, 32<<20))
+		f.Close()
+		if err != nil {
+			continue
+		}
+		files = append(files, uploadedFile{name: filepath.Base(fh.Filename), data: bytes.NewReader(data)})
+	}
+	installed, err := installSkillFromUpload(s.skillsDir, name, files)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	s.reloadSkills()
+	logf("SKILL", "installed skill %s from upload", installed)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": installed})
 }
 
 func (s *server) reloadSkills() {

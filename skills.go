@@ -1,7 +1,12 @@
 package main
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -201,4 +206,206 @@ func parseSkillMarkdown(raw string) (name, desc, body string) {
 		}
 	}
 	return name, desc, body
+}
+
+// ---------------------------------------------------------------------------
+// Skill installation from uploaded files / archives
+// ---------------------------------------------------------------------------
+
+// installSkillFromUpload installs a skill from uploaded files. It accepts:
+//   - a single .md file (treated as SKILL.md content)
+//   - a .zip / .tar / .tar.gz archive containing a skill folder or SKILL.md
+//
+// The skill name defaults to the archive/file base name (or an explicit name).
+// Files are extracted preserving their relative structure under skills/<name>/.
+// Returns the installed skill name.
+func installSkillFromUpload(skillsDir, name string, files []uploadedFile) (string, error) {
+	if len(files) == 0 {
+		return "", fmt.Errorf("no files uploaded")
+	}
+
+	// Determine the target skill name.
+	if name == "" {
+		// Derive from the first file's base name (strip extension).
+		base := files[0].name
+		base = strings.TrimSuffix(base, filepath.Ext(base))
+		// Handle .tar.gz double extension.
+		if strings.HasSuffix(strings.ToLower(base), ".tar") {
+			base = strings.TrimSuffix(base, filepath.Ext(base))
+		}
+		name = sanitizeKBName(base)
+	} else {
+		name = sanitizeKBName(name)
+	}
+	if name == "" {
+		return "", fmt.Errorf("could not determine skill name")
+	}
+
+	skillDir := filepath.Join(skillsDir, name)
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		return "", err
+	}
+
+	extracted := 0
+	for _, uf := range files {
+		lower := strings.ToLower(uf.name)
+		switch {
+		case strings.HasSuffix(lower, ".zip"):
+			tmp, err := os.CreateTemp("", "skill-upload-*.zip")
+			if err != nil {
+				continue
+			}
+			_, _ = io.Copy(tmp, uf.data)
+			tmp.Close()
+			n, err := extractZipAll(tmp.Name(), skillDir)
+			os.Remove(tmp.Name())
+			if err == nil {
+				extracted += n
+			}
+		case strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz"):
+			n, err := extractTarAll(uf.data, skillDir, true)
+			if err == nil {
+				extracted += n
+			}
+		case strings.HasSuffix(lower, ".tar"):
+			n, err := extractTarAll(uf.data, skillDir, false)
+			if err == nil {
+				extracted += n
+			}
+		case isMarkdown(uf.name):
+			// Single .md file: write as SKILL.md (or preserve name if it's already SKILL.md).
+			dstName := "SKILL.md"
+			if strings.EqualFold(uf.name, "SKILL.md") || strings.EqualFold(uf.name, "skill.md") {
+				dstName = "SKILL.md"
+			}
+			dst := filepath.Join(skillDir, dstName)
+			if writeDoc(dst, uf.data) == nil {
+				extracted++
+			}
+		default:
+			// Other files in the archive are handled by extractZipAll/extractTarAll.
+			// If a stray non-md file is uploaded directly, skip it.
+			continue
+		}
+	}
+
+	if extracted == 0 {
+		return "", fmt.Errorf("no skill files found in the uploaded content")
+	}
+
+	// Normalize: archives often wrap the skill in a single top-level folder
+	// (e.g. myskill/SKILL.md inside the zip). If skillDir contains exactly one
+	// subdirectory and no SKILL.md at its root, hoist that subdirectory's
+	// contents up one level so loadSkills can find skills/<name>/SKILL.md.
+	normalizeSkillDir(skillDir)
+
+	return name, nil
+}
+
+// normalizeSkillDir hoists wrapping directories up one level (repeatedly) so
+// that a SKILL.md ends up directly at skillDir/SKILL.md. Archives often wrap
+// the skill in one or more folders (e.g. myskill/ or deep/skill/); each
+// single-child directory layer without a SKILL.md at the current level is
+// collapsed.
+func normalizeSkillDir(skillDir string) {
+	for i := 0; i < 8; i++ { // bounded to avoid infinite loops
+		rootSkill := filepath.Join(skillDir, "SKILL.md")
+		if _, err := os.Stat(rootSkill); err == nil {
+			return // already correct
+		}
+		entries, err := os.ReadDir(skillDir)
+		if err != nil || len(entries) != 1 || !entries[0].IsDir() {
+			return // not a single wrapping dir; leave as-is
+		}
+		inner := filepath.Join(skillDir, entries[0].Name())
+		innerEntries, err := os.ReadDir(inner)
+		if err != nil {
+			return
+		}
+		// Hoist when the inner dir contains a markdown file directly, OR when
+		// it contains only subdirectories (a pure wrapper that may lead to the
+		// skill deeper down). Never hoist if it mixes files and dirs without a
+		// markdown file at this level — that is a real skill layout.
+		hasMD := false
+		hasFile := false
+		for _, e := range innerEntries {
+			if e.IsDir() {
+				continue
+			}
+			hasFile = true
+			if isMarkdown(e.Name()) {
+				hasMD = true
+			}
+		}
+		if !hasMD && hasFile {
+			return // real content at this level, not a wrapper
+		}
+		// Hoist: move inner contents up, remove the now-empty inner dir.
+		for _, e := range innerEntries {
+			_ = os.Rename(filepath.Join(inner, e.Name()), filepath.Join(skillDir, e.Name()))
+		}
+		_ = os.Remove(inner)
+	}
+}
+
+// extractZipAll extracts ALL files (not just .md) from a zip, preserving structure.
+func extractZipAll(zipPath, destDir string) (int, error) {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return 0, err
+	}
+	defer zr.Close()
+	count := 0
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		dst, err := safeDocPath(destDir, f.Name)
+		if err != nil {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		if writeDoc(dst, rc) == nil {
+			count++
+		}
+		rc.Close()
+	}
+	return count, nil
+}
+
+// extractTarAll extracts ALL files from a (possibly gzipped) tar, preserving structure.
+func extractTarAll(r io.Reader, destDir string, gzipped bool) (int, error) {
+	if gzipped {
+		gz, err := gzip.NewReader(r)
+		if err != nil {
+			return 0, err
+		}
+		defer gz.Close()
+		r = gz
+	}
+	tr := tar.NewReader(r)
+	count := 0
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return count, err
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		dst, err := safeDocPath(destDir, hdr.Name)
+		if err != nil {
+			continue
+		}
+		if writeDoc(dst, tr) == nil {
+			count++
+		}
+	}
+	return count, nil
 }

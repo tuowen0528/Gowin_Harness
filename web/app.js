@@ -39,6 +39,8 @@ const skillsPanelList = $("skillsPanelList");
 const kbPanelList = $("kbPanelList");
 const kbDrop = $("kbDrop");
 const kbFileInput = $("kbFileInput");
+const skillDrop = $("skillDrop");
+const skillFileInput = $("skillFileInput");
 const skillModal = $("skillModal");
 const kbModal = $("kbModal");
 const queueBar = $("queueBar");
@@ -61,6 +63,7 @@ const I18N = {
     tool: "tool: ", thinking: "Thinking", thinkingDone: "Reasoning", branchHere: "⤴ branch here",
     activity: "Activity", detailArgs: "Arguments", detailResult: "Result",
     skillsHint: "Instructions for the AI. Invoked with @name in the composer.",
+    skillDrop: "Drop a .md file or a .zip/.tar.gz skill package here to install",
     pluginsHint: "Extensions for Gowin itself, built by the community. Enable or disable each one.",
     maxIterations: "Max tool-calling rounds", maxIterationsHint: "How many tool-call rounds the agent may take per message. Raise it for long tasks.",
     rename: "Rename", delete: "Delete", deleteConv: "Delete this conversation?",
@@ -107,6 +110,7 @@ const I18N = {
     tool: "工具：", thinking: "思考中", thinkingDone: "思考过程", branchHere: "⤴ 在此分支",
     activity: "活动", detailArgs: "参数", detailResult: "结果",
     skillsHint: "给 AI 的指令。在输入框用 @名称 调用。",
+    skillDrop: "拖入 .md 文件或 .zip/.tar.gz 技能包以安装",
     pluginsHint: "扩展 Gowin 本身的社区插件。可逐个启用或停用。",
     maxIterations: "每轮最大工具调用轮数", maxIterationsHint: "Agent 每条消息可进行的工具调用轮数上限。长任务可调高。",
     rename: "重命名", delete: "删除", deleteConv: "删除此对话？",
@@ -153,6 +157,7 @@ const I18N = {
     tool: "工具：", thinking: "思考中", thinkingDone: "思考過程", branchHere: "⤴ 在此分支",
     activity: "活動", detailArgs: "參數", detailResult: "結果",
     skillsHint: "給 AI 的指令。在輸入框用 @名稱 呼叫。",
+    skillDrop: "拖入 .md 檔案或 .zip/.tar.gz 技能包以安裝",
     pluginsHint: "擴充 Gowin 本身的社群外掛。可逐個啟用或停用。",
     maxIterations: "每輪最大工具調用輪數", maxIterationsHint: "Agent 每則訊息可進行嘅工具調用輪數上限。長任務可調高。",
     rename: "重新命名", delete: "刪除", deleteConv: "刪除此對話？",
@@ -199,6 +204,7 @@ const I18N = {
     tool: "ツール：", thinking: "思考中", thinkingDone: "思考プロセス", branchHere: "⤴ ここで分岐",
     activity: "アクティビティ", detailArgs: "引数", detailResult: "結果",
     skillsHint: "AI への指示。入力欄で @名前 と入力して呼び出します。",
+    skillDrop: ".md ファイルまたは .zip/.tar.gz スキルパッケージをドロップしてインストール",
     pluginsHint: "Gowin 本体を拡張するコミュニティプラグイン。個別に有効/無効できます。",
     maxIterations: "ツール呼び出しの最大ラウンド数", maxIterationsHint: "1メッセージあたりのツール呼び出しラウンド数の上限制限。長いタスクでは増やしてください。",
     rename: "名前を変更", delete: "削除", deleteConv: "この会話を削除しますか？",
@@ -1921,6 +1927,7 @@ function switchTab(name) {
 }
 
 /* ---------- Sidebar function switching ------------------------------------ */
+let skillsPollTimer = null;
 function switchFn(name) {
   fnChat.classList.toggle("active", name === "chat");
   fnSkills.classList.toggle("active", name === "skills");
@@ -1930,9 +1937,24 @@ function switchFn(name) {
   panelSkills.classList.toggle("hidden", name !== "skills");
   panelPlugins.classList.toggle("hidden", name !== "plugins");
   panelKb.classList.toggle("hidden", name !== "kb");
-  if (name === "skills") refreshSkills();
+  if (name === "skills") { refreshSkills(); startSkillsPoll(); }
+  else stopSkillsPoll();
   if (name === "plugins") refreshPlugins();
   if (name === "kb") refreshKB();
+}
+
+// startSkillsPoll refreshes the skill list every few seconds while the Skills
+// panel is open, so skills added manually (dropped into the skills/ folder)
+// appear without a restart.
+function startSkillsPoll() {
+  if (skillsPollTimer) return;
+  skillsPollTimer = setInterval(() => {
+    if (panelSkills.classList.contains("hidden")) { stopSkillsPoll(); return; }
+    refreshSkills();
+  }, 3000);
+}
+function stopSkillsPoll() {
+  if (skillsPollTimer) { clearInterval(skillsPollTimer); skillsPollTimer = null; }
 }
 
 async function refreshSkills() {
@@ -2029,6 +2051,22 @@ async function openSkillEditor(name) {
     $("skillInstr").value = "";
   }
   skillModal.classList.remove("hidden");
+}
+
+// installSkillFiles uploads dropped/picked .md files or archives to install a
+// skill. The server extracts archives and reloads the skill list, so the new
+// skill appears immediately without a restart.
+async function installSkillFiles(files) {
+  if (!files.length) return;
+  const fd = new FormData();
+  for (const f of files) fd.append("files", f, f.name);
+  const r = await fetch("/api/skills/upload", { method: "POST", body: fd });
+  const j = await r.json();
+  if (r.ok) {
+    await refreshSkills();
+  } else {
+    alert(t("error") + (j.error || ""));
+  }
 }
 
 async function saveSkill() {
@@ -2486,10 +2524,19 @@ fnChat.addEventListener("click", () => switchFn("chat"));
 fnSkills.addEventListener("click", () => switchFn("skills"));
 fnPlugins.addEventListener("click", () => switchFn("plugins"));
 fnKb.addEventListener("click", () => switchFn("kb"));
-$("skillNew").addEventListener("click", () => openSkillEditor(null));
 $("skillSave").addEventListener("click", saveSkill);
 $("skillCancel").addEventListener("click", () => skillModal.classList.add("hidden"));
 $("skillDelete").addEventListener("click", deleteSkill);
+skillDrop.addEventListener("click", () => skillFileInput.click());
+skillFileInput.addEventListener("change", () => { installSkillFiles(skillFileInput.files); skillFileInput.value = ""; });
+panelSkills.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); skillDrop.classList.add("dragging"); });
+panelSkills.addEventListener("dragleave", () => skillDrop.classList.remove("dragging"));
+panelSkills.addEventListener("drop", (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  skillDrop.classList.remove("dragging");
+  if (e.dataTransfer.files.length) installSkillFiles(e.dataTransfer.files);
+});
 $("kbImportBtn").addEventListener("click", importKB);
 kbDrop.addEventListener("click", () => kbFileInput.click());
 kbFileInput.addEventListener("change", () => { importKBFiles(kbFileInput.files); kbFileInput.value = ""; });

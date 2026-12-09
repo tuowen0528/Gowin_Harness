@@ -877,6 +877,19 @@ footer textarea { flex: 1; resize: none; }
 .kb-drop:hover { border-color: var(--accent); color: var(--label2); }
 .kb-drop.dragging { border-color: var(--accent); background: var(--accent-soft); color: var(--label); }
 
+.skill-drop {
+  margin: 10px 12px;
+  padding: 14px 10px;
+  border: 1px dashed var(--separator);
+  border-radius: var(--radius-sm);
+  text-align: center;
+  font-size: var(--fs-caption);
+  color: var(--label3);
+  cursor: pointer;
+}
+.skill-drop:hover { border-color: var(--accent); color: var(--label2); }
+.skill-drop.dragging { border-color: var(--accent); background: var(--accent-soft); color: var(--label); }
+
 /* Knowledge base confirm buttons */
 .kb-actions { display: flex; gap: 8px; margin-top: 6px; }
 
